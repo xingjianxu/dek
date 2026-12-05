@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+instance=${1:?instance directory required}
+action=${2:?expected start, stop or qmp}
+socket=$instance/qmp.sock
+
+qmp() {
+    python3 - "$socket" "$1" <<'PY'
+import json
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as monitor:
+    monitor.settimeout(5)
+    monitor.connect(sys.argv[1])
+    with monitor.makefile("rwb") as stream:
+        greeting = json.loads(stream.readline())
+        if "QMP" not in greeting:
+            raise SystemExit("Invalid QMP greeting")
+        for command in ("qmp_capabilities", sys.argv[2]):
+            stream.write(json.dumps({"execute": command}).encode() + b"\n")
+            stream.flush()
+            for line in stream:
+                response = json.loads(line)
+                if "error" in response:
+                    raise SystemExit(json.dumps(response))
+                if "return" in response:
+                    break
+            else:
+                raise SystemExit("QMP connection closed before the response")
+        print(json.dumps(response))
+PY
+}
+
+case $action in
+    start)
+        cd -- "$instance"
+        qemu=$instance/qemu
+        share=$qemu/share/qemu
+        port=$(jq -er .managementPort config.json)
+        seed=()
+        if [[ -f seed.img ]]; then
+            seed=(-drive if=none,id=seed,format=raw,file=seed.img,readonly=on
+                -device virtio-blk-pci,drive=seed)
+        fi
+        exec "$qemu/bin/qemu-system-x86_64" -name dek-arch-lab -machine q35,accel=kvm -cpu host \
+            -smp 4 -m 8192 -display none -monitor none -sandbox on \
+            -chardev file,id=serial,path=serial.log,append=on -serial chardev:serial \
+            -qmp unix:qmp.sock,server=on,wait=off \
+            -drive "if=pflash,unit=0,format=raw,readonly=on,file=$share/edk2-x86_64-code.fd" \
+            -drive if=pflash,unit=1,format=raw,file=vars.fd \
+            -drive if=none,id=os,format=qcow2,file=os.qcow2 \
+            -device virtio-blk-pci,drive=os,bootindex=1 "${seed[@]}" \
+            -netdev "user,id=guest,ipv6=off,hostfwd=tcp:127.0.0.1:$port-:2222" \
+            -device virtio-net-pci,netdev=guest
+        ;;
+    stop)
+        if [[ -n ${3:-} ]] && qmp system_powerdown >/dev/null; then
+            while kill -0 "$3" 2>/dev/null; do
+                sleep 1
+            done
+        fi
+        ;;
+    qmp) qmp "${3:?QMP command required}" ;;
+    *) printf 'Unknown VM action: %s\n' "$action" >&2; exit 2 ;;
+esac

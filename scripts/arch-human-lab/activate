@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin
+export LC_ALL=C
+
+release_root=/opt/dek-lab
+
+fail() {
+    printf 'dek-lab activate: %s\n' "$*" >&2
+    exit 1
+}
+
+# The only privileged inputs are fixed-format metadata and bytes on stdin.
+# The candidate is never evaluated or opened from a build-user-controlled path.
+((EUID == 0 && $# == 0)) || fail 'expected root and no arguments'
+cd /
+IFS= read -rn 256 header || fail 'missing candidate header'
+[[ "$header" =~ ^([0-9a-f]{40})\ ([0-9a-f]{64})\ ([0-9a-f]{64})\ (dek\ [0-9][0-9A-Za-z.+-]*)$ ]] ||
+    fail 'invalid candidate header'
+sha=${BASH_REMATCH[1]}
+archive_hash=${BASH_REMATCH[2]}
+binary_hash=${BASH_REMATCH[3]}
+version=${BASH_REMATCH[4]}
+
+[[ -d "$release_root" && ! -L "$release_root" && $(stat -c '%u:%a' -- "$release_root") == 0:755 ]] ||
+    fail 'release root must be a root-owned directory with mode 0755'
+releases="$release_root/releases"
+install -d -m 0755 -- "$releases"
+[[ ! -L "$releases" && $(stat -c '%u:%a' -- "$releases") == 0:755 ]] ||
+    fail 'releases must be a root-owned directory with mode 0755'
+exec 8>"$release_root/.activate.lock"
+flock -x 8
+
+stage="$releases/.stage"
+pending="$release_root/.current.new"
+release="$releases/$sha"
+cleanup() {
+    rm -rf -- "$stage"
+    rm -f -- "$pending"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cleanup
+mkdir -- "$stage"
+cat >"$stage/dek"
+hash=$(sha256sum -- "$stage/dek")
+[[ ${hash%% *} == "$binary_hash" ]] || fail 'candidate hash does not match'
+[[ $(od -An -N4 -tx1 -- "$stage/dek") == ' 7f 45 4c 46' ]] || fail 'candidate is not an ELF binary'
+
+link="releases/$sha"
+if [[ -e "$release" ]]; then
+    # A previous activation may have finished the release directory and lost
+    # its connection before updating current. Keep its verified binary.
+    [[ -d "$release" && ! -L "$release" && -f "$release/dek" && -x "$release/dek" && ! -L "$release/dek" ]] ||
+        fail 'existing release executable is invalid'
+    binary_hash=$(jq -er --arg sha "$sha" --arg archive "$archive_hash" \
+        'select(.sha == $sha and .archive_sha256 == $archive) | .binary_sha256' "$release/manifest.json")
+    hash=$(sha256sum -- "$release/dek")
+    [[ ${hash%% *} == "$binary_hash" ]] || fail 'existing release hash does not match'
+    if [[ $(readlink -- "$release_root/current" || true) == "$link" ]]; then
+        exit 0
+    fi
+    version=$(jq -er .version "$release/manifest.json")
+fi
+
+published_at=$(date -u +%FT%TZ)
+jq -n --arg sha "$sha" --arg archive "$archive_hash" --arg binary "$binary_hash" \
+    --arg version "$version" --arg published "$published_at" \
+    '{sha:$sha,archive_sha256:$archive,binary_sha256:$binary,version:$version,published_at:$published}' \
+    >"$stage/manifest.json"
+chmod 0644 -- "$stage/manifest.json"
+if [[ -d "$release" ]]; then
+    mv -fT -- "$stage/manifest.json" "$release/manifest.json"
+else
+    chmod 0755 -- "$stage" "$stage/dek"
+    mv -T -- "$stage" "$release"
+fi
+ln -s -- "$link" "$pending"
+sync -f -- "$releases"
+mv -fT -- "$pending" "$release_root/current"
+sync -f -- "$release_root"

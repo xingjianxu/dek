@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(realpath -- "$(dirname -- "$0")/../arch-human-lab")
+test_root="${TMPDIR:-${DEK_DEV_ROOT:-/data/dek-dev}/runs/110}"
+mkdir -p -- "$test_root"
+scratch=$(mktemp -d "$test_root/arch-human-lab-publish.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+
+export fixture="$scratch"
+mkdir -- "$scratch/bin" "$scratch/instance" "$scratch/guest-home" "$scratch/release"
+chmod 0755 -- "$scratch/release"
+touch -- "$scratch/instance/ssh.conf"
+git init --quiet --initial-branch master "$scratch/upstream"
+git -C "$scratch/upstream" config user.name Test
+git -C "$scratch/upstream" config user.email test@example.invalid
+
+commit_version() {
+    local version=$1
+    printf '%s\n' '#include <stdio.h>' "int main(void) { return puts(\"dek $version\") < 0; }" \
+        >"$scratch/upstream/dek.c"
+    git -C "$scratch/upstream" add dek.c
+    git -C "$scratch/upstream" commit --quiet -m "$version"
+    git -C "$scratch/upstream" rev-parse HEAD
+}
+
+first=$(commit_version 1.0.0)
+
+# Keep Git's fetch/archive logic and the real guest scripts. Replace external
+# HTTPS, SSH and Cargo with a local repository, command transport and ELF build.
+cat >"$scratch/bin/git" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+for arg; do
+    case "$arg" in
+        https://github.com/xingjianxu/dek.git) args+=("$fixture/upstream") ;;
+        *) args+=("$arg") ;;
+    esac
+done
+GIT_ALLOW_PROTOCOL=file exec "$fixture_git" "${args[@]}"
+SHIM
+
+cat >"$scratch/bin/ssh" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 4 && $1 == -F && $2 == "$fixture/instance/ssh.conf" && $3 == dek-lab-publish ]]
+export HOME="$fixture/guest-home" SSH_ORIGINAL_COMMAND="$4"
+if [[ $4 == publish\ * ]]; then
+    printf '%s\n' "$4" >>"$fixture/transfers"
+    case "${transport:-}" in
+        truncate)
+            head -c 1 >"$fixture/truncated.tar"
+            exec "$fixture/receive" <"$fixture/truncated.tar"
+            ;;
+        lose-ack)
+            "$fixture/receive" >/dev/null
+            exit 255
+            ;;
+    esac
+fi
+exec "$fixture/receive"
+SHIM
+
+cat >"$scratch/bin/cargo" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == 'build --locked --release -p dek-cli --bin dek' && $EUID != 0 ]]
+mkdir -p -- "$CARGO_TARGET_DIR/release"
+exec cc -o "$CARGO_TARGET_DIR/release/dek" dek.c
+SHIM
+
+cat >"$scratch/bin/sudo" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 3 && $1 == -n && $2 == -- && $3 == "$fixture/activate" ]]
+exec unshare --map-root-user -- "$3"
+SHIM
+
+cat >"$scratch/bin/mv" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${transport:-} == interrupt-before-current && ${!#} == "$fixture/release/current" ]]; then
+    exit 143
+fi
+exec "$fixture_mv" "$@"
+SHIM
+
+# The privileged script uses a separate user namespace, isolated release
+# directory and the host tool path. It never needs real host root.
+sed -e "s|^release_root=.*|release_root='$scratch/release'|" \
+    -e "s|^activate=.*|activate='$scratch/activate'|" "$root/receive" >"$scratch/receive"
+sed -e "s|^release_root=.*|release_root='$scratch/release'|" \
+    -e "s|^export PATH=.*|export PATH='$scratch/bin:$PATH'|" "$root/activate" >"$scratch/activate"
+chmod +x -- "$scratch/receive" "$scratch/activate" "$scratch/bin/"*
+export fixture_git fixture_mv
+fixture_git=$(command -v git)
+fixture_mv=$(command -v mv)
+export PATH="$scratch/bin:$PATH"
+
+publish() {
+    "$root/publish" "$scratch/instance" >"$scratch/host.out" 2>"$scratch/host.err"
+}
+
+expect_failure() {
+    if publish; then
+        printf 'Publication unexpectedly succeeded\n' >&2
+        return 1
+    fi
+}
+
+assert_active() {
+    local expected_sha=$1 expected_version=$2
+    local current="$scratch/release/current" actual_hash
+    actual_hash=$(sha256sum -- "$current/dek")
+    jq -e --arg sha "$expected_sha" --arg version "$expected_version" --arg hash "${actual_hash%% *}" \
+        '.sha == $sha and .version == $version and .binary_sha256 == $hash and
+         (.published_at | type == "string")' "$current/manifest.json" >/dev/null
+    [[ $("$current/dek" --version) == "$expected_version" ]]
+}
+
+publish
+assert_active "$first" 'dek 1.0.0'
+cmp -- "$scratch/instance/publish-manifest.json" <(jq -c . "$scratch/release/current/manifest.json")
+publish
+[[ $(wc -l <"$scratch/transfers") == 1 ]]
+
+printf '#error intentional failed build\n' >"$scratch/upstream/dek.c"
+git -C "$scratch/upstream" commit --all --quiet -m 'fail build'
+expect_failure
+assert_active "$first" 'dek 1.0.0'
+
+second=$(commit_version 2.0.0)
+export transport=truncate
+expect_failure
+assert_active "$first" 'dek 1.0.0'
+
+export transport=interrupt-before-current
+expect_failure
+assert_active "$first" 'dek 1.0.0'
+[[ -x "$scratch/release/releases/$second/dek" ]]
+
+export transport=lose-ack
+expect_failure
+assert_active "$second" 'dek 2.0.0'
+unset transport
+publish
+[[ $(wc -l <"$scratch/transfers") == 5 ]]
+jq -e --arg sha "$second" '.sha == $sha' "$scratch/instance/publish-manifest.json" >/dev/null
+
+git -C "$scratch/upstream" update-ref refs/heads/master "$first"
+expect_failure
+assert_active "$second" 'dek 2.0.0'
+[[ $(wc -l <"$scratch/transfers") == 5 ]]
+
+printf 'Arch human lab publication, failure recovery, no-op and rollback rejection passed\n'
