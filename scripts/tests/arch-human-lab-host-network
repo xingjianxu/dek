@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+scripts=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+test_root="${TMPDIR:-${DEK_DEV_ROOT:-/data/dek-dev}/runs/112}"
+mkdir -p -- "$test_root"
+scratch=$(mktemp -d "$test_root/arch-human-lab-host-network.XXXXXXXX")
+trap 'rm -r -- "$scratch"' EXIT
+
+export fixture_ip
+fixture_ip=$(command -v ip)
+mkdir -- "$scratch/bin"
+cat >"$scratch/bin/ip" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${fail_address_add:-} == 1 && "$*" == 'address add 192.168.254.1/30 brd + dev dek-lab0' ]]; then
+    exit 1
+fi
+exec "$fixture_ip" "$@"
+SHIM
+chmod +x -- "$scratch/bin/ip"
+
+# The fixture changes only the lock location and executable lookup. All
+# network operations use a real kernel TAP and nftables in a fresh namespace.
+sed -e "s|^lock_file=.*|lock_file='$scratch/lock'|" \
+    -e "s|^export PATH=.*|export PATH='$scratch/bin:$PATH'|" \
+    "$scripts/arch-human-lab/host-network" >"$scratch/host-network"
+chmod +x -- "$scratch/host-network"
+
+ln -s -- "$scratch/host-network" "$scratch/dek-arch-lab-network"
+mkdir -- "$scratch/generator"
+unshare --map-root-user -- "$scratch/dek-arch-lab-network" \
+    "$scratch/generator" "$scratch/generator.early" "$scratch/generator.late"
+unit=dek-arch-lab-network.service
+[[ $(readlink -- "$scratch/generator/multi-user.target.wants/$unit") == "/usr/local/lib/systemd/system/$unit" ]]
+
+unshare --map-root-user --net -- bash -euo pipefail -s -- "$scratch/host-network" <<'TEST'
+helper=$1
+owner=$(id -un)
+device=dek-lab0
+table=dek_arch_lab_host
+
+expect_failure() {
+    if "$helper" start "$owner"; then
+        printf 'Unexpectedly configured the private network\n' >&2
+        return 1
+    fi
+}
+
+assert_absent() {
+    if ip link show dev "$device" >/dev/null 2>&1 || nft list table inet "$table" >/dev/null 2>&1; then
+        printf 'Private TAP or forward filter was left behind\n' >&2
+        return 1
+    fi
+}
+
+nft add table inet unrelated
+unrelated=$(nft -j list table inet unrelated)
+
+# A conflicting device and an overlapping route are preserved.
+ip link add dev "$device" type dummy
+expect_failure
+ip -j -d link show dev "$device" | jq -e '.[0].linkinfo.info_kind == "dummy"' >/dev/null
+ip link delete dev "$device"
+for route in 192.168.254.0/24 192.168.254.2/32; do
+    ip route add blackhole "$route"
+    expect_failure
+    ip route show exact "$route" | grep -F -- "${route%/32}" >/dev/null
+    assert_absent
+    ip route delete blackhole "$route"
+done
+
+nft add table inet "$table"
+expect_failure
+nft list table inet "$table" >/dev/null
+nft delete table inet "$table"
+
+# A failure after installation of the filter must remove the newly created
+# link and rules while keeping all other nft tables.
+export fail_address_add=1
+expect_failure
+assert_absent
+unset fail_address_add
+
+"$helper" start "$owner"
+first_link=$(ip -j -d link show dev "$device")
+first_rules=$(nft -j list table inet "$table")
+jq -e --arg owner "$owner" '.[0] |
+    (.flags | index("UP")) and
+    (.linkinfo.info_kind == "tun") and
+    (.linkinfo.info_data | .persist and .type == "tap" and .user == $owner)' <<<"$first_link" >/dev/null
+ip -j -4 address show dev "$device" |
+    jq -e '.[0].addr_info | any(.local == "192.168.254.1" and .prefixlen == 30)' >/dev/null
+jq -e --arg device "$device" '
+    any(.nftables[]; .chain.hook == "forward") and
+    ([.nftables[].rule | select(. != null) | .expr |
+      select(any(has("drop"))) | .[].match |
+      select(.right == $device) | .left.meta.key] == ["iifname", "oifname"])
+' <<<"$first_rules" >/dev/null
+
+"$helper" start "$owner"
+[[ $(ip -j -d link show dev "$device") == "$first_link" ]]
+[[ $(nft -j list table inet "$table") == "$first_rules" ]]
+
+ip address delete 192.168.254.1/30 dev "$device"
+nft flush chain inet "$table" forward
+"$helper" start "$owner"
+ip -j -4 address show dev "$device" |
+    jq -e '.[0].addr_info | any(.local == "192.168.254.1" and .prefixlen == 30)' >/dev/null
+nft -j list table inet "$table" |
+    jq -e '[.nftables[] | .rule | select(. != null)] | length == 2' >/dev/null
+
+"$helper" stop "$owner"
+"$helper" stop "$owner"
+assert_absent
+[[ $(nft -j list table inet unrelated) == "$unrelated" ]]
+TEST
+
+printf 'Host private TAP, forward filter, conflict handling, rollback and repeat passed\n'
