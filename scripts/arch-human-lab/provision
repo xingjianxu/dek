@@ -2,61 +2,93 @@
 set -euo pipefail
 umask 077
 
-address=${1:?EasyTier IPv4 required}
-shift
-[[ $address =~ ^10\.200\.0\.[0-9]{1,3}$ && $# -gt 0 ]]
-peers=()
-for peer in "$@"; do
-    [[ $peer =~ ^tcp://[a-zA-Z0-9.-]+:[0-9]+$ ]]
-    peers+=(-p "$peer")
-done
+legacy_service=dek-lab-easytier.service
+legacy_unit=/etc/systemd/system/$legacy_service
+legacy_credential=/etc/dek-lab-easytier.env
 
-credential=$(mktemp /etc/.dek-lab-easytier.XXXXXXXX)
-trap '[[ ! -f $credential ]] || unlink "$credential"' EXIT
-grep '^ET_NETWORK_SECRET=.' > "$credential"
-[[ $(wc -l < "$credential") == 1 ]]
-mv -fT -- "$credential" /etc/dek-lab-easytier.env
-
-# cloud-init has already selected the mirror before running this transaction.
-if [[ ! -f /var/lib/dek-lab/packages-ready ]]; then
-    pacman -Syyu --needed --noconfirm archlinux-keyring openssh sudo nftables ruby rust gcc make git jq easytier-core easytier-cli
-    install -d -m 0755 /var/lib/dek-lab
-    touch /var/lib/dek-lab/packages-ready
-fi
-
-cat > /etc/nftables.conf <<'NFT'
+configure_firewall() (
+    local legacy_rule= stage
+    if [[ $1 == transitional && -f $legacy_unit ]]; then
+        legacy_rule='        iifname "dek-et" ip saddr 10.200.0.0/24 tcp dport 22 accept'
+    fi
+    stage=$(mktemp /etc/.dek-lab-nft.XXXXXXXX)
+    trap '[[ ! -f $stage ]] || unlink "$stage"' EXIT
+    cat > "$stage" <<NFT
 #!/usr/bin/nft -f
-flush ruleset
+table inet dek_lab
+flush table inet dek_lab
 table inet dek_lab {
     chain input {
         type filter hook input priority filter
-        iifname "dek-et" ip saddr 10.200.0.0/24 tcp dport 22 accept
+        ip saddr 192.168.254.1 ip daddr 192.168.254.2 tcp dport 22 accept
+$legacy_rule
         tcp dport 22 drop
         ip saddr 10.0.2.2 tcp dport 2222 accept
         tcp dport 2222 drop
     }
 }
 NFT
-nft -c -f /etc/nftables.conf
-systemctl enable nftables
-systemctl reload-or-restart nftables
-printf -v peer_args ' %s' "${peers[@]}"
-cat > /etc/systemd/system/dek-lab-easytier.service <<UNIT
-[Unit]
-Description=EasyTier for the dek Arch test machine
-After=network-online.target nftables.service
-Wants=network-online.target
-Requires=nftables.service
+    nft -c -f "$stage"
+    chmod 0644 "$stage"
+    mv -fT -- "$stage" /etc/nftables.conf
+    systemctl enable nftables
+    systemctl reload-or-restart nftables
+)
 
-[Service]
-EnvironmentFile=/etc/dek-lab-easytier.env
-ExecStart=/usr/bin/easytier-core --network-name pnet --hostname dek-arch-lab --instance-name pnet --dev-name dek-et --ipv4 $address/24 --private-mode true --no-listener --rpc-portal 127.0.0.1:15888$peer_args
-Restart=on-failure
-RestartSec=5
+prepare() (
+    local stage
+    # cloud-init selects TUNA before the first full upgrade.
+    if [[ ! -f /var/lib/dek-lab/packages-ready ]]; then
+        pacman -Syyu --needed --noconfirm archlinux-keyring openssh sudo nftables ruby rust gcc make git jq
+        install -d -m 0755 /var/lib/dek-lab
+        touch /var/lib/dek-lab/packages-ready
+    fi
 
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable --now dek-lab-easytier.service
-systemctl restart dek-lab-easytier.service
+    stage=$(mktemp /etc/systemd/network/.dek-lab-local.XXXXXXXX)
+    trap '[[ ! -f $stage ]] || unlink "$stage"' EXIT
+    cat > "$stage" <<'NETWORK'
+[Match]
+MACAddress=52:54:00:de:6b:02
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=192.168.254.2/30
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+NETWORK
+    chmod 0644 "$stage"
+    mv -fT -- "$stage" /etc/systemd/network/20-dek-lab-local.network
+    networkctl reload
+    configure_firewall transitional
+)
+
+finalize() {
+    local package
+    local -a legacy_packages=()
+    # The host calls this only after verifying the pinned SSH key over the TAP.
+    configure_firewall local
+    if [[ -f $legacy_unit ]]; then
+        systemctl disable --now "$legacy_service"
+        unlink "$legacy_unit"
+        systemctl daemon-reload
+    fi
+    if [[ -f $legacy_credential ]]; then
+        unlink "$legacy_credential"
+    fi
+    for package in easytier-cli easytier-core; do
+        if pacman -Q "$package" >/dev/null 2>&1; then
+            legacy_packages+=("$package")
+        fi
+    done
+    if (( ${#legacy_packages[@]} > 0 )); then
+        pacman -R --noconfirm "${legacy_packages[@]}"
+    fi
+}
+
+case ${1:-} in
+    prepare) prepare ;;
+    finalize) finalize ;;
+    *) printf 'Expected prepare or finalize\n' >&2; exit 2 ;;
+esac

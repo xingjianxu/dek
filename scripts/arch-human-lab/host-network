@@ -1,0 +1,211 @@
+#!/run/current-system/sw/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/run/current-system/sw/bin
+export LC_ALL=C
+
+device=dek-lab0
+host=192.168.254.1
+prefix=30
+subnet=192.168.254.0/30
+table=dek_arch_lab_host
+unit=dek-arch-lab-network.service
+marker="Managed by $unit"
+lock_file=/run/lock/dek-arch-lab-network.lock
+installed=/etc/dek-arch-lab/host-network
+unit_file="/usr/local/lib/systemd/system/$unit"
+generator=/usr/local/lib/systemd/system-generators/dek-arch-lab-network
+
+fail() {
+    printf 'dek-lab host network: %s\n' "$*" >&2
+    exit 1
+}
+
+install_service() {
+    local owner uid loaded scratch
+    ((EUID != 0)) || fail 'run install as the account that runs QEMU'
+    owner=$(id -un)
+    uid=$(id -u)
+    [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail 'unsupported account name'
+    loaded=$(systemctl show --property=FragmentPath --value "$unit")
+    [[ -z "$loaded" || "$loaded" == "$unit_file" ]] || fail "unit already registered at $loaded"
+    if [[ -e "$generator" || -L "$generator" ]]; then
+        [[ $(readlink -- "$generator") == "$installed" ]] || fail "conflicting generator $generator"
+    fi
+
+    scratch=$(mktemp)
+    trap 'unlink "$scratch"' EXIT
+    cat >"$scratch" <<UNIT
+[Unit]
+Description=Private host network for the dek Arch lab
+After=nftables.service network.target
+Before=user@$uid.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$installed start $owner
+ExecReload=$installed start $owner
+ExecStop=$installed stop $owner
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+    local -a root=(/run/wrappers/bin/sudo -n)
+    "${root[@]}" install -d -m 0755 -- "${installed%/*}" "${unit_file%/*}" "${generator%/*}"
+    "${root[@]}" install -C -o root -g root -m 0755 -- "$0" "$installed"
+    "${root[@]}" install -C -o root -g root -m 0644 -- "$scratch" "$unit_file"
+    unlink "$scratch"
+    trap - EXIT
+
+    "${root[@]}" systemctl daemon-reload
+    "${root[@]}" systemctl reload-or-restart "$unit"
+
+    # NixOS owns the read-only /etc/systemd/system tree. Regenerate the
+    # persistent registration's Wants link whenever the manager loads units.
+    if [[ ! -e "$generator" && ! -L "$generator" ]]; then
+        "${root[@]}" ln -sT -- "$installed" "$generator"
+    fi
+    [[ $(readlink -- "$generator") == "$installed" ]] || fail "conflicting generator $generator"
+    "${root[@]}" systemctl daemon-reload
+    systemctl --quiet is-enabled "$unit"
+}
+
+managed_link() {
+    local info
+    info=$(ip -j -d link show | jq -c --arg device "$device" 'map(select(.ifname == $device)) | .[0]')
+    if [[ "$info" != null ]]; then
+        jq -e --arg unit "$unit" --arg owner "$owner" '
+            .ifalias == $unit and .linkinfo.info_kind == "tun" and
+            (.linkinfo.info_data | .type == "tap" and .persist and .user == $owner)
+        ' <<<"$info" >/dev/null || fail "device $device is already in use"
+    fi
+    printf '%s\n' "$info"
+}
+
+managed_table() {
+    local listed description
+    listed=$(nft -j list tables)
+    if jq -e --arg table "$table" 'any(.nftables[]; .table.family == "inet" and .table.name == $table)' \
+        <<<"$listed" >/dev/null; then
+        description=$(nft -j list table inet "$table")
+        jq -e --arg marker "$marker" 'any(.nftables[]; .table.comment == $marker)' \
+            <<<"$description" >/dev/null || fail "nft table inet $table is already in use"
+        printf '%s\n' "$description"
+    else
+        printf 'null\n'
+    fi
+}
+
+guard_current() {
+    jq -e --arg device "$device" '
+        def drop_rule($field):
+            [{"match": {"op": "==", "left": {"meta": {"key": $field}}, "right": $device}},
+             {"drop": null}];
+        ([.nftables[].chain | select(. != null) | {name, type, hook, prio, policy}] ==
+            [{"name":"forward", "type":"filter", "hook":"forward", "prio":-50, "policy":"accept"}]) and
+        ([.nftables[].rule | select(. != null) | .expr | map(select(has("counter") | not))] ==
+            [drop_rule("iifname"), drop_rule("oifname")])
+    ' >/dev/null <<<"$1"
+}
+
+install_guard() {
+    # Replacement is a single transaction. Other tables are untouched.
+    nft -f - <<RULES
+add table inet $table
+delete table inet $table
+table inet $table {
+    comment "$marker"
+    chain forward {
+        type filter hook forward priority -50; policy accept;
+        iifname "$device" counter drop
+        oifname "$device" counter drop
+    }
+}
+RULES
+}
+
+start_network() (
+    local link rules specific wider addresses='[]' created_link=false created_guard=false
+    link=$(managed_link)
+    rules=$(managed_table)
+    if [[ "$link" != null ]]; then
+        addresses=$(ip -j -4 address show dev "$device" | jq -c '.[0].addr_info // []')
+        jq -e --arg host "$host" --argjson prefix "$prefix" \
+            'all(.local == $host and .prefixlen == $prefix)' <<<"$addresses" >/dev/null ||
+            fail "device $device already has another IPv4 address"
+    fi
+    specific=$(ip -4 -j route show table all root "$subnet")
+    wider=$(ip -4 -j route show table all match "$subnet")
+    jq -es --arg device "$device" 'add | all(.dst == "default" or .dev == $device)' \
+        <<<"$specific"$'\n'"$wider" >/dev/null || fail "subnet $subnet conflicts with an existing route"
+
+    rollback() {
+        if [[ "$created_link" == true ]]; then
+            ip link delete dev "$device" || return
+        fi
+        if [[ "$created_guard" == true && "$link" == null ]]; then
+            nft delete table inet "$table"
+        fi
+    }
+    trap rollback EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    # The forward block must be present before the TAP can carry traffic.
+    if [[ "$rules" == null ]] || ! guard_current "$rules"; then
+        install_guard
+        if [[ "$rules" == null ]]; then
+            created_guard=true
+        fi
+    fi
+    if [[ "$link" == null ]]; then
+        ip tuntap add dev "$device" mode tap user "$owner"
+        created_link=true
+        ip link set dev "$device" alias "$unit"
+    fi
+    if [[ "$addresses" == '[]' ]]; then
+        ip address add "$host/$prefix" brd + dev "$device"
+    fi
+    if ! jq -e '.flags | index("UP")' <<<"$link" >/dev/null 2>&1; then
+        ip link set dev "$device" up
+    fi
+    trap - EXIT
+)
+
+stop_network() {
+    local link rules
+    link=$(managed_link)
+    rules=$(managed_table)
+    if [[ "$link" != null ]]; then
+        ip link delete dev "$device"
+    fi
+    if [[ "$rules" != null ]]; then
+        nft delete table inet "$table"
+    fi
+}
+
+if [[ "${0##*/}" == "${generator##*/}" ]]; then
+    ((EUID == 0 && $# == 3)) || fail 'expected systemd generator arguments'
+    wants="$1/multi-user.target.wants"
+    install -d -m 0755 -- "$wants"
+    ln -sT -- "$unit_file" "$wants/$unit"
+    exit
+fi
+
+case "${1:-}" in
+    install)
+        [[ $# == 1 ]] || fail 'usage: host-network install'
+        install_service
+        ;;
+    start|stop)
+        ((EUID == 0 && $# == 2)) || fail 'start and stop require root and a QEMU account'
+        owner=$2
+        id -u -- "$owner" >/dev/null
+        exec 9>"$lock_file"
+        flock -x 9
+        "$1"_network
+        ;;
+    *) fail 'usage: host-network install | start USER | stop USER' ;;
+esac

@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-    printf 'Usage: %s prepare IMAGE_ID | configure EASYTIER_PEER... | enable-publish\n' "$0" >&2
+    printf 'Usage: %s prepare IMAGE_ID | configure | enable-publish\n' "$0" >&2
     exit 2
 }
 fail() {
@@ -15,24 +15,21 @@ scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
 dev_root=$(realpath -m -- "${DEK_DEV_ROOT:-/data/dek-dev}")
 parent=$dev_root/vm/instances
 instance=$parent/dek-arch-lab
+local_address=192.168.254.2
 [[ $instance =~ ^/[[:alnum:]_./-]+$ ]] || fail 'unsupported characters in instance path'
 mkdir -p -- "$parent"
 exec {lock}>"$parent/.dek-arch-lab.lock"
 flock -x "$lock"
 
 prepare() {
-    local image=$1 address=${DEK_LAB_ADDRESS:-10.200.0.111} port=${DEK_LAB_PORT:-22222}
+    local image=$1 port=${DEK_LAB_PORT:-22222}
     local qemu base scratch authorized guest_key
-    [[ $address =~ ^10\.200\.0\.([1-9][0-9]{0,2})$ && ${BASH_REMATCH[1]} -le 252 ]] ||
-        fail 'expected an EasyTier address in 10.200.0.1–252'
     [[ $port =~ ^[1-9][0-9]{3,4}$ && $port -le 65535 ]] || fail 'invalid management port'
     [[ $(uname -m) == x86_64 && -r /dev/kvm && -w /dev/kvm ]] || fail 'x86_64 KVM is required'
     qemu=$(realpath -- "${DEK_LAB_QEMU:-$(dirname -- "$(realpath -- "$(command -v qemu-system-x86_64)")")/..}")
     test -x "$qemu/bin/qemu-system-x86_64" && test -x "$qemu/bin/qemu-img" ||
         fail 'set DEK_LAB_QEMU to the existing QEMU installation prefix'
     if [[ ! -f $instance/config.json ]]; then
-        easytier-cli -o json peer | jq -e --arg address "$address" 'all(.[]; .ipv4 != $address)' >/dev/null ||
-            fail 'EasyTier address already in use or peer information unavailable'
         [[ -z $(ss -lntH "sport = :$port") ]] || fail 'management port already in use'
         base=$("$scripts/../arch-vm-image" check "$image")
         scratch=$(mktemp -d "$parent/.dek-arch-lab.XXXXXXXX")
@@ -47,7 +44,7 @@ prepare() {
         ssh-keygen -l -f "$authorized" >/dev/null
         ssh-keygen -q -t ed25519 -N '' -C dek-lab-admin -f "$scratch/admin"
         ssh-keygen -q -t ed25519 -N '' -C dek-lab-publish -f "$scratch/publish-key"
-        jq -n --arg address "$address" --arg image "$image" --argjson port "$port" \
+        jq -n --arg address "$local_address" --arg image "$image" --argjson port "$port" \
             '{address:$address, image:$image, managementPort:$port}' > "$scratch/config.json"
         make_seed "$scratch"
         "$qemu/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$scratch/os.qcow2" 64G
@@ -57,16 +54,16 @@ prepare() {
         mv -T -- "$scratch" "$instance"
         trap - EXIT
     fi
-    jq -e --arg address "$address" --arg image "$image" --argjson port "$port" \
-        '.address == $address and .image == $image and .managementPort == $port' "$instance/config.json" >/dev/null ||
-        fail 'existing VM uses a different image, address or port'
+    jq -e --arg image "$image" --argjson port "$port" \
+        '.image == $image and .managementPort == $port' "$instance/config.json" >/dev/null ||
+        fail 'existing VM uses a different image or management port'
     if [[ ! -L $instance/qemu ]]; then
         case $qemu in
             /nix/store/*) nix-store --realise "$qemu" --add-root "$instance/qemu" --indirect >/dev/null ;;
             *) ln -s -- "$qemu" "$instance/qemu" ;;
         esac
     fi
-    install -m 0755 "$scripts/vm" "$instance/bin/vm"
+    install_vm_launcher
     cat > "$instance/dek-arch-lab.service" <<UNIT
 [Unit]
 Description=Persistent dek Arch Linux KVM test machine
@@ -215,19 +212,48 @@ GUEST
     admin "$command"
 }
 
+install_vm_launcher() {
+    "$scripts/host-network" install
+    local stage
+    stage=$(mktemp "$instance/bin/.vm.XXXXXXXX")
+    install -m 0755 "$scripts/vm" "$stage"
+    mv -fT -- "$stage" "$instance/bin/vm"
+}
+
+local_ssh_ready() {
+    local pinned scanned
+    pinned=$(awk '$2 == "ssh-ed25519" {print $3}' "$instance/known_hosts")
+    scanned=$(ssh-keyscan -T 2 -t ed25519 "$local_address" 2>/dev/null) || return 1
+    [[ -n $pinned && $(awk '$2 == "ssh-ed25519" {print $3}' <<< "$scanned") == "$pinned" ]]
+}
+
 configure() {
-    local peer peer_args address
-    (( $# > 0 )) || usage
-    for peer in "$@"; do
-        [[ $peer =~ ^tcp://[a-zA-Z0-9.-]+:[0-9]+$ ]] || fail "invalid EasyTier peer: $peer"
-    done
-    printf -v peer_args ' %s' "$@"
-    address=$(jq -er .address "$instance/config.json")
+    local publish_lock stage
+    [[ -f $instance/config.json ]] || fail 'prepare the VM before configuring it'
+    exec {publish_lock}>"$instance/publish.lock"
+    flock -x "$publish_lock"
+    install_vm_launcher
     admin cloud-init status --wait
     admin 'sudo -n install -d -m 0755 /usr/local/libexec'
     install_guest_helper "$scripts/provision" dek-lab-provision
-    sudo -n cat "${DEK_LAB_EASYTIER_ENV:-/run/agenix/easytier}" |
-        admin "sudo -n /usr/local/libexec/dek-lab-provision $address$peer_args"
+    admin 'sudo -n /usr/local/libexec/dek-lab-provision prepare'
+
+    if ! jq -e --arg address "$local_address" '.address == $address' "$instance/config.json" >/dev/null &&
+        ! local_ssh_ready; then
+        systemctl --user restart dek-arch-lab.service
+    fi
+    for ((attempt=0; attempt<90; attempt++)); do
+        if local_ssh_ready; then
+            admin 'sudo -n /usr/local/libexec/dek-lab-provision finalize'
+            stage=$(mktemp "$instance/.config.XXXXXXXX")
+            jq --arg address "$local_address" '.address = $address' "$instance/config.json" > "$stage"
+            mv -fT -- "$stage" "$instance/config.json"
+            printf 'ssh://xingjian@%s\n' "$local_address"
+            return
+        fi
+        sleep 2
+    done
+    fail "SSH at $local_address did not present the pinned guest host key"
 }
 
 enable_publish() {
@@ -272,7 +298,7 @@ UNIT
 
 case ${1:-} in
     prepare) [[ $# -eq 2 ]] || usage; prepare "$2" ;;
-    configure) shift; configure "$@" ;;
+    configure) [[ $# -eq 1 ]] || usage; configure ;;
     enable-publish) [[ $# -eq 1 ]] || usage; enable_publish ;;
     *) usage ;;
 esac

@@ -16,17 +16,33 @@ scripts=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 address=$(jq -er .address "$instance/config.json")
 "$scripts/arch-human-lab/vm" "$instance" qmp query-kvm |
     jq -e '.return.enabled and .return.present' >/dev/null
-easytier-cli -o json peer | jq -e --arg address "$address" '
-    any(.[]; .ipv4 == $address and .hostname == "dek-arch-lab")' >/dev/null
+ip -j -4 route get "$address" | jq -e '
+    .[0].dev == "dek-lab0" and .[0].prefsrc == "192.168.254.1"' >/dev/null
 
-ssh=(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
+ssh=(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=3 -o ServerAliveCountMax=2
+    -o StrictHostKeyChecking=yes
     -o "UserKnownHostsFile=$instance/known_hosts" -o GlobalKnownHostsFile=/dev/null
     -o HostKeyAlias=dek-arch-lab -o IdentitiesOnly=yes -o IdentityAgent=none)
 target="xingjian@$address"
 "${ssh[@]}" -i "$identity" "$target" bash -s <<'GUEST'
 set -euo pipefail
 test "$(id -un)" = xingjian
-test "$(sudo -n id -u)" = 0
+test "$(sudo -n -k id -u)" = 0
+read -r client _ local_address _ <<< "$SSH_CONNECTION"
+test "$client" = 192.168.254.1
+test "$local_address" = 192.168.254.2
+if systemctl is-active --quiet dek-lab-easytier.service; then
+    printf 'Legacy EasyTier service still active\n' >&2
+    exit 1
+fi
+sudo -n test ! -e /etc/dek-lab-easytier.env
+test ! -e /etc/systemd/system/dek-lab-easytier.service
+for package in easytier-cli easytier-core; do
+    if pacman -Q "$package" >/dev/null 2>&1; then
+        printf 'Legacy package is still installed: %s\n' "$package" >&2
+        exit 1
+    fi
+done
 source /etc/os-release
 test "$ID" = arch
 grep -Fx 'Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch' /etc/pacman.d/mirrorlist
