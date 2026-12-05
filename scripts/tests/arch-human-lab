@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+    printf 'Usage: %s INSTANCE_DIR SSH_IDENTITY\n' "$0" >&2
+    exit 2
+fi
+
+instance=$1
+identity=$2
+scripts=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+[[ -r $instance/config.json && -r $instance/known_hosts ]] || {
+    printf 'Arch human lab is not provisioned: %s\n' "$instance" >&2
+    exit 1
+}
+address=$(jq -er .address "$instance/config.json")
+"$scripts/arch-human-lab/vm" "$instance" qmp query-kvm |
+    jq -e '.return.enabled and .return.present' >/dev/null
+easytier-cli -o json peer | jq -e --arg address "$address" '
+    any(.[]; .ipv4 == $address and .hostname == "dek-arch-lab")' >/dev/null
+
+ssh=(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
+    -o "UserKnownHostsFile=$instance/known_hosts" -o GlobalKnownHostsFile=/dev/null
+    -o HostKeyAlias=dek-arch-lab -o IdentitiesOnly=yes -o IdentityAgent=none)
+target="xingjian@$address"
+"${ssh[@]}" -i "$identity" "$target" bash -s <<'GUEST'
+set -euo pipefail
+test "$(id -un)" = xingjian
+test "$(sudo -n id -u)" = 0
+source /etc/os-release
+test "$ID" = arch
+grep -Fx 'Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch' /etc/pacman.d/mirrorlist
+test "$(command -v dek)" = /usr/local/bin/dek
+dek --version
+GUEST
+
+unknown=$(mktemp -d)
+trap 'rm -r -- "$unknown"' EXIT
+ssh-keygen -q -t ed25519 -N '' -f "$unknown/key"
+if "${ssh[@]}" -i "$unknown/key" "$target" true 2>"$unknown/ssh.stderr"; then
+    printf 'Unexpected SSH access with a key absent from authorized_keys\n' >&2
+    exit 1
+fi
+grep -F 'Permission denied (publickey)' "$unknown/ssh.stderr"

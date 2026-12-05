@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+fail() {
+    printf 'dek-lab publish: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ $# == 1 ]] || fail "usage: $0 INSTANCE_DIR"
+instance=$(realpath -e -- "$1")
+[[ -d "$instance" && -f "$instance/ssh.conf" ]] || fail 'instance is missing ssh.conf'
+
+log() {
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a -- "$instance/publish.log"
+}
+
+exec 9>"$instance/publish.lock"
+if ! flock -n 9; then
+    log 'skip reason=publisher-busy'
+    exit 0
+fi
+
+stage="$instance/publish-stage"
+sha=unknown
+cleanup() {
+    local status=$?
+    rm -rf -- "$stage"
+    if ((status != 0)); then
+        log "failed sha=$sha exit=$status"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+rm -rf -- "$stage"
+mkdir -- "$stage"
+
+# The scheduled publisher reads public master without inheriting developer Git
+# configuration, credentials or the checkout in which it was invoked.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+repo="$instance/source.git"
+if [[ ! -f "$repo/HEAD" ]]; then
+    git init --quiet --bare --template= "$repo"
+fi
+git_cache() {
+    git --git-dir="$repo" -c credential.helper= -c protocol.allow=never \
+        -c protocol.https.allow=always "$@"
+}
+git_cache fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head \
+    https://github.com/xingjianxu/dek.git '+refs/heads/master:refs/dek-lab/master'
+sha=$(git_cache rev-parse --verify 'refs/dek-lab/master^{commit}')
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'unexpected commit ID from Git'
+
+connect() {
+    ssh -F "$instance/ssh.conf" dek-lab-publish "$@"
+}
+
+manifest() {
+    # Accept one reply and persist only the publication fields.
+    jq -cse '
+        select(length == 1) | .[0] |
+        if . == {"sha":null} then .
+        elif (.sha | test("^[0-9a-f]{40}\\z")) and
+             (.archive_sha256 | test("^[0-9a-f]{64}\\z")) and
+             (.binary_sha256 | test("^[0-9a-f]{64}\\z")) and
+             (.version | test("^dek [0-9][0-9A-Za-z.+-]*\\z")) and
+             (.published_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+        then {sha,archive_sha256,binary_sha256,version,published_at}
+        else empty end
+    ' 2>/dev/null
+}
+
+record() {
+    printf '%s\n' "$1" >"$stage/manifest.json"
+    if ! cmp -s -- "$stage/manifest.json" "$instance/publish-manifest.json"; then
+        mv -fT -- "$stage/manifest.json" "$instance/publish-manifest.json"
+    fi
+}
+
+reply=$(connect status </dev/null) || fail 'guest status unavailable'
+active=$(manifest <<<"$reply") || fail 'guest returned an invalid status manifest'
+active_sha=$(jq -r .sha <<<"$active")
+record "$active"
+
+if [[ "$active_sha" != null ]]; then
+    git_cache merge-base --is-ancestor "$active_sha" "$sha" 2>/dev/null ||
+        fail "fetched master $sha does not descend from installed commit $active_sha"
+    # Preserve the installed commit even if upstream later rewrites master.
+    git_cache update-ref refs/dek-lab/installed "$active_sha"
+    if [[ "$active_sha" == "$sha" ]]; then
+        log "skip sha=$sha reason=already-current"
+        exit 0
+    fi
+fi
+
+git_cache archive --format=tar "$sha" >"$stage/source.tar"
+archive_hash=$(sha256sum -- "$stage/source.tar")
+archive_hash=${archive_hash%% *}
+log "build sha=$sha previous=$active_sha"
+reply=$(connect "publish $sha $archive_hash" <"$stage/source.tar") ||
+    fail 'guest publication did not acknowledge success'
+published=$(manifest <<<"$reply") || fail 'guest returned an invalid publication manifest'
+jq -e --arg sha "$sha" --arg hash "$archive_hash" \
+    '.sha == $sha and .archive_sha256 == $hash' <<<"$published" >/dev/null ||
+    fail 'guest publication manifest does not match the transferred commit'
+git_cache update-ref refs/dek-lab/installed "$sha"
+record "$published"
+log "published $published"

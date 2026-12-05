@@ -50,6 +50,7 @@ cd "$tree"
 | `/data/dek-dev/cargo/target/<worktree>/` | 各 worktree 独立编译目录；手动运行 cargo 时也设置 CARGO_TARGET_DIR |
 | `/data/dek-dev/cache/` | 下载缓存，Cargo 使用 cache/cargo |
 | `/data/dek-dev/vm/base/<image-id>/` | 已校验的只读 Arch 基础镜像 |
+| `/data/dek-dev/vm/instances/<name>/` | 长期人工测试机的持久磁盘、配置和发布记录 |
 | `/data/dek-dev/runs/<编号>/<run>/` | 单次验证的差分盘、临时目录、日志与报告 |
 
 `scripts/check` 自动设置 Cargo 与临时目录；普通主工作区的验证记在 `runs/workspace/`。托管 CI 用 `DEK_DEV_ROOT` 指向 runner 临时目录。VM 测试每轮使用独立差分盘，成功只清理本轮数据，失败保留诊断。部署后的求值缓存与计划路径见设计第 4 节。

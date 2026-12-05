@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+usage() {
+    printf 'Usage: %s prepare IMAGE_ID | configure EASYTIER_PEER... | enable-publish\n' "$0" >&2
+    exit 2
+}
+fail() {
+    printf 'arch-human-lab: %s\n' "$*" >&2
+    exit 1
+}
+
+scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+dev_root=$(realpath -m -- "${DEK_DEV_ROOT:-/data/dek-dev}")
+parent=$dev_root/vm/instances
+instance=$parent/dek-arch-lab
+[[ $instance =~ ^/[[:alnum:]_./-]+$ ]] || fail 'unsupported characters in instance path'
+mkdir -p -- "$parent"
+exec {lock}>"$parent/.dek-arch-lab.lock"
+flock -x "$lock"
+
+prepare() {
+    local image=$1 address=${DEK_LAB_ADDRESS:-10.200.0.111} port=${DEK_LAB_PORT:-22222}
+    local qemu base scratch authorized guest_key
+    [[ $address =~ ^10\.200\.0\.([1-9][0-9]{0,2})$ && ${BASH_REMATCH[1]} -le 252 ]] ||
+        fail 'expected an EasyTier address in 10.200.0.1–252'
+    [[ $port =~ ^[1-9][0-9]{3,4}$ && $port -le 65535 ]] || fail 'invalid management port'
+    [[ $(uname -m) == x86_64 && -r /dev/kvm && -w /dev/kvm ]] || fail 'x86_64 KVM is required'
+    qemu=$(realpath -- "${DEK_LAB_QEMU:-$(dirname -- "$(realpath -- "$(command -v qemu-system-x86_64)")")/..}")
+    test -x "$qemu/bin/qemu-system-x86_64" && test -x "$qemu/bin/qemu-img" ||
+        fail 'set DEK_LAB_QEMU to the existing QEMU installation prefix'
+    if [[ ! -f $instance/config.json ]]; then
+        easytier-cli -o json peer | jq -e --arg address "$address" 'all(.[]; .ipv4 != $address)' >/dev/null ||
+            fail 'EasyTier address already in use or peer information unavailable'
+        [[ -z $(ss -lntH "sport = :$port") ]] || fail 'management port already in use'
+        base=$("$scripts/../arch-vm-image" check "$image")
+        scratch=$(mktemp -d "$parent/.dek-arch-lab.XXXXXXXX")
+        trap '[[ ! -d $scratch ]] || rm -r -- "$scratch"' EXIT
+        authorized=$scratch/host-authorized-keys
+        for file in "$HOME/.ssh/authorized_keys" /etc/ssh/authorized_keys.d/xingjian; do
+            if [[ -f $file ]]; then
+                awk 'NF && $1 !~ /^#/' "$file" >> "$authorized"
+            fi
+        done
+        [[ -s $authorized ]] || fail 'no xingjian public keys in the host SSH authorization files'
+        ssh-keygen -l -f "$authorized" >/dev/null
+        ssh-keygen -q -t ed25519 -N '' -C dek-lab-admin -f "$scratch/admin"
+        ssh-keygen -q -t ed25519 -N '' -C dek-lab-publish -f "$scratch/publish-key"
+        jq -n --arg address "$address" --arg image "$image" --argjson port "$port" \
+            '{address:$address, image:$image, managementPort:$port}' > "$scratch/config.json"
+        make_seed "$scratch"
+        "$qemu/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$scratch/os.qcow2" 64G
+        cp -- "$qemu/share/qemu/edk2-i386-vars.fd" "$scratch/vars.fd"
+        chmod u+w "$scratch/vars.fd"
+        mkdir -- "$scratch/bin"
+        mv -T -- "$scratch" "$instance"
+        trap - EXIT
+    fi
+    jq -e --arg address "$address" --arg image "$image" --argjson port "$port" \
+        '.address == $address and .image == $image and .managementPort == $port' "$instance/config.json" >/dev/null ||
+        fail 'existing VM uses a different image, address or port'
+    if [[ ! -L $instance/qemu ]]; then
+        case $qemu in
+            /nix/store/*) nix-store --realise "$qemu" --add-root "$instance/qemu" --indirect >/dev/null ;;
+            *) ln -s -- "$qemu" "$instance/qemu" ;;
+        esac
+    fi
+    install -m 0755 "$scripts/vm" "$instance/bin/vm"
+    cat > "$instance/dek-arch-lab.service" <<UNIT
+[Unit]
+Description=Persistent dek Arch Linux KVM test machine
+
+[Service]
+Type=simple
+ExecStart=$instance/bin/vm $instance start
+ExecStop=$instance/bin/vm $instance stop \$MAINPID
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
+UNIT
+    systemctl --user enable --now "$instance/dek-arch-lab.service"
+    if [[ ! -s $instance/known_hosts ]]; then
+        for ((attempt=0; attempt<180; attempt++)); do
+            guest_key=$(sed -n 's/^DEK_LAB_HOST_KEY \(ssh-ed25519 [A-Za-z0-9+/=]*\).*/\1/p' "$instance/serial.log" 2>/dev/null | tail -n1 || :)
+            [[ -z $guest_key ]] || break
+            sleep 2
+        done
+        [[ -n $guest_key ]] || fail "waiting for SSH host key timed out, see $instance/serial.log"
+        printf 'dek-arch-lab %s\n' "$guest_key" > "$instance/known_hosts"
+        ssh-keygen -lf "$instance/known_hosts"
+    fi
+    cat > "$instance/ssh.conf" <<SSH
+Host dek-lab-admin
+    User dek-setup
+    IdentityFile "$instance/admin"
+Host dek-lab-publish
+    User dek-build
+    IdentityFile "$instance/publish-key"
+Host dek-lab-admin dek-lab-publish
+    HostName 127.0.0.1
+    HostKeyAlias dek-arch-lab
+    Port $port
+    UserKnownHostsFile "$instance/known_hosts"
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    IdentitiesOnly yes
+    IdentityAgent none
+    BatchMode yes
+    ClearAllForwardings yes
+    ConnectTimeout 5
+    ServerAliveInterval 15
+    ServerAliveCountMax 4
+SSH
+    printf '%s\n' "$instance"
+}
+
+make_seed() {
+    local directory=$1
+    printf 'instance-id: dek-arch-lab\nlocal-hostname: dek-arch-lab\n' > "$directory/meta-data"
+    local sshd_config
+    sshd_config=$(cat <<'SSHD'
+Port 22
+Port 2222
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+Subsystem sftp internal-sftp
+Match LocalPort 22
+    AllowUsers xingjian
+Match LocalPort 2222
+    AllowUsers dek-setup dek-build
+Match User dek-build
+    AuthorizedKeysFile /etc/ssh/dek-lab-build.keys
+    ForceCommand /usr/local/libexec/dek-lab-receive
+    DisableForwarding yes
+    PermitTTY no
+SSHD
+)
+    {
+        printf '#cloud-config\n'
+        jq -n --rawfile keys "$directory/host-authorized-keys" --rawfile admin "$directory/admin.pub" \
+            --rawfile publish "$directory/publish-key.pub" --arg sshd "$sshd_config" '
+            def lines: split("\n") | map(select(length > 0));
+            def account($name): {name:$name,shell:"/bin/bash",lock_passwd:true};
+            {
+                ssh_pwauth:false, disable_root:true, ssh_deletekeys:true, ssh_genkeytypes:["ed25519"],
+                users:[
+                    (account("xingjian") + {groups:["wheel"], sudo:"ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys:($keys|lines)}),
+                    (account("dek-setup") + {sudo:"ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys:($admin|lines)}),
+                    account("dek-build")
+                ],
+                write_files:[
+                    {path:"/etc/ssh/sshd_config",permissions:"0600",content:$sshd},
+                    {path:"/etc/ssh/dek-lab-build.keys",permissions:"0644",content:("restrict " + $publish)},
+                    {path:"/etc/pacman.d/mirrorlist",permissions:"0644",content:"Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch\n"}
+                ],
+                runcmd:[
+                    ["chown","-R","xingjian:xingjian","/home/xingjian/.ssh"],
+                    ["chmod","0700","/home/xingjian/.ssh"],
+                    ["chmod","0600","/home/xingjian/.ssh/authorized_keys"],
+                    ["/usr/bin/sshd","-t"],
+                    ["systemctl","enable","--now","sshd"],
+                    ["systemctl","restart","sshd"],
+                    ["sh","-c","printf \"DEK_LAB_HOST_KEY %s\\n\" \"$(cat /etc/ssh/ssh_host_ed25519_key.pub)\" >/dev/ttyS0"]
+                ]
+            }'
+    } > "$directory/user-data"
+    truncate -s 2M "$directory/seed.img"
+    mkfs.vfat -n CIDATA "$directory/seed.img" >/dev/null
+    mcopy -i "$directory/seed.img" "$directory/meta-data" "$directory/user-data" ::/
+}
+
+admin() {
+    ssh -F "$instance/ssh.conf" dek-lab-admin "$@"
+}
+
+install_guest_helper() {
+    local source=$1 name=$2 digest remote command
+    digest=$(sha256sum < "$source")
+    remote=$(cat <<'GUEST'
+set -euo pipefail
+directory=/usr/local/libexec
+stage=$(mktemp "$directory/.dek-lab-helper.XXXXXXXX")
+trap 'unlink "$stage" 2>/dev/null || :' EXIT
+cat > "$stage"
+printf '%s  %s\n' "$2" "$stage" | sha256sum --check --status
+bash -n "$stage"
+chmod 0755 "$stage"
+mv -fT -- "$stage" "$directory/$1"
+GUEST
+)
+    printf -v command '%q ' sudo -n bash -c "$remote" -- "$name" "${digest%% *}"
+    admin "$command" < "$source"
+}
+
+install_guest_publish_rule() {
+    local remote command
+    remote=$(cat <<'GUEST'
+set -euo pipefail
+stage=$(mktemp /etc/sudoers.d/.dek-lab-publish.XXXXXXXX)
+trap 'unlink "$stage" 2>/dev/null || :' EXIT
+printf '%s\n' 'dek-build ALL=(root) NOPASSWD: /usr/local/libexec/dek-lab-activate ""' > "$stage"
+chmod 0440 "$stage"
+visudo -cf "$stage"
+mv -fT -- "$stage" /etc/sudoers.d/dek-lab-publish
+GUEST
+)
+    printf -v command '%q ' sudo -n bash -c "$remote"
+    admin "$command"
+}
+
+configure() {
+    local peer peer_args address
+    (( $# > 0 )) || usage
+    for peer in "$@"; do
+        [[ $peer =~ ^tcp://[a-zA-Z0-9.-]+:[0-9]+$ ]] || fail "invalid EasyTier peer: $peer"
+    done
+    printf -v peer_args ' %s' "$@"
+    address=$(jq -er .address "$instance/config.json")
+    admin cloud-init status --wait
+    admin 'sudo -n install -d -m 0755 /usr/local/libexec'
+    install_guest_helper "$scripts/provision" dek-lab-provision
+    sudo -n cat "${DEK_LAB_EASYTIER_ENV:-/run/agenix/easytier}" |
+        admin "sudo -n /usr/local/libexec/dek-lab-provision $address$peer_args"
+}
+
+enable_publish() {
+    local publish_lock stage
+    exec {publish_lock}>"$instance/publish.lock"
+    flock -x "$publish_lock"
+    admin 'sudo -n install -d -m 0755 /opt/dek-lab/releases /usr/local/libexec /usr/local/bin'
+    install_guest_helper "$scripts/receive" dek-lab-receive
+    install_guest_helper "$scripts/activate" dek-lab-activate
+    admin 'sudo -n ln -sfnT /opt/dek-lab/current/dek /usr/local/bin/dek'
+    install_guest_publish_rule
+    stage=$(mktemp "$instance/bin/.publish.XXXXXXXX")
+    install -m 0755 "$scripts/publish" "$stage"
+    mv -fT -- "$stage" "$instance/bin/publish"
+    cat > "$instance/dek-arch-lab-publish.service" <<UNIT
+[Unit]
+Description=Publish master to the dek Arch Linux test machine
+After=dek-arch-lab.service
+Requires=dek-arch-lab.service
+
+[Service]
+Type=oneshot
+ExecStart=$instance/bin/publish $instance
+TimeoutStartSec=30min
+UMask=0077
+UNIT
+    cat > "$instance/dek-arch-lab-publish.timer" <<'UNIT'
+[Unit]
+Description=Check for new dek master commits
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNIT
+    systemctl --user link "$instance/dek-arch-lab-publish.service"
+    systemctl --user enable --now "$instance/dek-arch-lab-publish.timer"
+}
+
+case ${1:-} in
+    prepare) [[ $# -eq 2 ]] || usage; prepare "$2" ;;
+    configure) shift; configure "$@" ;;
+    enable-publish) [[ $# -eq 1 ]] || usage; enable_publish ;;
+    *) usage ;;
+esac

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+release_root=/opt/dek-lab
+activate=/usr/local/libexec/dek-lab-activate
+
+fail() {
+    printf 'dek-lab receive: %s\n' "$*" >&2
+    exit 1
+}
+
+status() {
+    local current="$release_root/current" link release sha hash expected
+    if [[ ! -e "$current" && ! -L "$current" ]]; then
+        printf '{"sha":null}\n'
+        return
+    fi
+    link=$(readlink -- "$current") || fail 'current release must be a symlink'
+    [[ "$link" =~ ^releases/([0-9a-f]{40})$ ]] || fail 'invalid current release link'
+    sha=${BASH_REMATCH[1]}
+    release="$release_root/$link"
+    [[ -f "$release/dek" && -x "$release/dek" && ! -L "$release/dek" ]] ||
+        fail 'installed release executable is missing'
+    expected=$(jq -er --arg sha "$sha" 'select(.sha == $sha) | .binary_sha256' "$release/manifest.json") ||
+        fail 'installed release manifest is invalid'
+    hash=$(sha256sum -- "$release/dek")
+    [[ ${hash%% *} == "$expected" ]] || fail 'installed release hash does not match its manifest'
+    cat -- "$release/manifest.json"
+}
+
+((EUID != 0)) || fail 'the build account must be unprivileged'
+command=${SSH_ORIGINAL_COMMAND:-}
+if [[ "$command" == status ]]; then
+    status
+    exit
+fi
+if [[ "$command" =~ ^publish\ ([0-9a-f]{40})\ ([0-9a-f]{64})$ ]]; then
+    sha=${BASH_REMATCH[1]}
+    archive_hash=${BASH_REMATCH[2]}
+else
+    fail 'expected status or publish SHA ARCHIVE_SHA256'
+fi
+
+# Retain downloaded Cargo dependencies. Give each commit a fresh target and
+# source directory so cached fingerprints cannot pick up another commit's build.
+state="$HOME/.cache/dek-lab"
+stage="$state/work"
+export CARGO_HOME="$state/cargo"
+export CARGO_TARGET_DIR="$stage/target"
+mkdir -p -- "$CARGO_HOME"
+exec 9>"$state/build.lock"
+flock -n 9 || fail 'a build is already in progress'
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+rm -rf -- "$stage"
+mkdir -p -- "$stage/source"
+
+cat >"$stage/source.tar"
+hash=$(sha256sum -- "$stage/source.tar")
+[[ ${hash%% *} == "$archive_hash" ]] || fail 'source archive hash does not match'
+[[ $(git get-tar-commit-id <"$stage/source.tar") == "$sha" ]] ||
+    fail 'source archive does not identify the requested commit'
+
+active=$(status) || fail 'cannot verify the installed release'
+if [[ $(jq -r .sha <<<"$active") == "$sha" ]]; then
+    printf '%s\n' "$active"
+    exit
+fi
+
+tar -xf "$stage/source.tar" --directory "$stage/source" --no-same-owner --no-same-permissions
+(
+    cd -- "$stage/source"
+    cargo build --locked --release -p dek-cli --bin dek </dev/null >&2
+)
+candidate="$CARGO_TARGET_DIR/release/dek"
+[[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]] ||
+    fail 'Cargo did not produce an executable dek'
+binary_hash=$(sha256sum -- "$candidate")
+version=$(timeout 30s "$candidate" --version </dev/null) || fail 'candidate --version failed'
+[[ "$version" =~ ^dek\ [0-9][0-9A-Za-z.+-]*$ ]] || fail 'candidate returned an invalid version'
+{
+    printf '%s %s %s %s\n' "$sha" "$archive_hash" "${binary_hash%% *}" "$version"
+    cat -- "$candidate"
+} | sudo -n -- "$activate"
+status
